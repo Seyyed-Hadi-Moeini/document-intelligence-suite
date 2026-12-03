@@ -1,28 +1,44 @@
 """
 Professional Automation Module
 Provides scheduling, GitHub Actions workflow generation, and task automation capabilities.
+
+Features:
+- Task scheduling with multiple schedule types (interval, daily, weekly, monthly, cron)
+- Retry logic with configurable attempts and exponential backoff
+- Execution history tracking with detailed status
+- GitHub Actions workflow generation (Python CI, Docker CI, Release)
+- System utilities (backup, cleanup, health checks, command execution)
 """
 
-import os
 import json
-import subprocess
-import schedule
-import time
-import threading
-from datetime import datetime, timedelta
-from pathlib import Path
-from typing import Dict, List, Optional, Callable, Any
-from dataclasses import dataclass, asdict
-from enum import Enum
 import logging
+import os
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Union
 
+import schedule
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+from shared.config import get_settings
+from shared.exceptions import (
+    ConfigurationError,
+    SystemCommandError,
+    TaskExecutionError,
+    TaskSchedulerError,
+    ValidationError,
+    WorkflowGenerationError,
 )
-logger = logging.getLogger(__name__)
+from shared.logging import get_logger, LoggerMixin
+
+
+logger = get_logger(__name__)
 
 
 class TaskStatus(Enum):
@@ -36,26 +52,130 @@ class TaskStatus(Enum):
 
 @dataclass
 class AutomationTask:
-    """Represents an automated task."""
+    """
+    Represents an automated task.
+
+    Attributes:
+        id: Unique task identifier
+        name: Human-readable task name
+        description: Task description
+        schedule_type: Schedule type ('interval', 'daily', 'weekly', 'monthly', 'cron')
+        schedule_value: Schedule value (e.g., '1h', '09:00', 'monday', '1 0 * * *')
+        command: Command to execute
+        working_dir: Working directory for command execution
+        enabled: Whether task is enabled
+        max_retries: Maximum retry attempts
+        retry_delay: Delay between retries in seconds
+        timeout: Command timeout in seconds
+        environment: Environment variables
+        tags: Task tags for categorization
+    """
     id: str
     name: str
     description: str
-    schedule_type: str  # 'interval', 'daily', 'weekly', 'monthly', 'cron'
-    schedule_value: str  # e.g., '1h', '09:00', 'monday', '1 0 * * *'
+    schedule_type: str
+    schedule_value: str
     command: str
     working_dir: str = "."
     enabled: bool = True
     max_retries: int = 3
-    retry_delay: int = 60  # seconds
-    timeout: int = 3600  # seconds
+    retry_delay: int = 60
+    timeout: int = 3600
     environment: Dict[str, str] = None
     tags: List[str] = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.environment is None:
             self.environment = {}
         if self.tags is None:
             self.tags = []
+
+    def validate(self) -> None:
+        """Validate task configuration."""
+        if not self.id or not self.id.strip():
+            raise ValidationError("Task ID cannot be empty", field="id")
+
+        if not self.name or not self.name.strip():
+            raise ValidationError("Task name cannot be empty", field="name")
+
+        valid_schedule_types = ("interval", "daily", "weekly", "monthly", "cron")
+        if self.schedule_type not in valid_schedule_types:
+            raise ValidationError(
+                f"Invalid schedule_type: {self.schedule_type}. "
+                f"Must be one of: {', '.join(valid_schedule_types)}",
+                field="schedule_type",
+                value=self.schedule_type,
+            )
+
+        if not self.command or not self.command.strip():
+            raise ValidationError("Command cannot be empty", field="command")
+
+        if self.max_retries < 0:
+            raise ValidationError("max_retries cannot be negative", field="max_retries")
+
+        if self.retry_delay < 0:
+            raise ValidationError("retry_delay cannot be negative", field="retry_delay")
+
+        if self.timeout <= 0:
+            raise ValidationError("timeout must be positive", field="timeout")
+
+        # Validate schedule_value based on schedule_type
+        self._validate_schedule_value()
+
+    def _validate_schedule_value(self) -> None:
+        """Validate schedule_value format based on schedule_type."""
+        if self.schedule_type == "interval":
+            # Should be like '1h', '30m', '5s'
+            import re
+            if not re.match(r"^\d+[hms]$", self.schedule_value):
+                raise ValidationError(
+                    "Interval schedule_value must be like '1h', '30m', or '5s'",
+                    field="schedule_value",
+                    value=self.schedule_value,
+                )
+
+        elif self.schedule_type == "daily":
+            # Should be HH:MM in 24-hour format
+            import re
+            if not re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", self.schedule_value):
+                raise ValidationError(
+                    "Daily schedule_value must be HH:MM in 24-hour format (e.g., '02:00')",
+                    field="schedule_value",
+                    value=self.schedule_value,
+                )
+
+        elif self.schedule_type == "weekly":
+            # Should be a day name
+            valid_days = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+            if self.schedule_value.lower() not in valid_days:
+                raise ValidationError(
+                    f"Weekly schedule_value must be a day name: {', '.join(valid_days)}",
+                    field="schedule_value",
+                    value=self.schedule_value,
+                )
+
+        elif self.schedule_type == "monthly":
+            # Should be a day number 1-31
+            try:
+                day = int(self.schedule_value)
+                if not 1 <= day <= 31:
+                    raise ValueError
+            except ValueError:
+                raise ValidationError(
+                    "Monthly schedule_value must be a day number 1-31",
+                    field="schedule_value",
+                    value=self.schedule_value,
+                )
+
+        elif self.schedule_type == "cron":
+            # Basic cron validation (5 fields)
+            parts = self.schedule_value.split()
+            if len(parts) != 5:
+                raise ValidationError(
+                    "Cron schedule_value must have 5 fields (minute hour day month weekday)",
+                    field="schedule_value",
+                    value=self.schedule_value,
+                )
 
 
 @dataclass
@@ -71,117 +191,227 @@ class TaskExecution:
     error: str = ""
     retry_count: int = 0
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary."""
+        return {
+            "task_id": self.task_id,
+            "task_name": self.task_name,
+            "status": self.status.value,
+            "start_time": self.start_time,
+            "end_time": self.end_time,
+            "duration": self.duration,
+            "output": self.output,
+            "error": self.error,
+            "retry_count": self.retry_count,
+        }
 
-class TaskScheduler:
+
+class TaskScheduler(LoggerMixin):
     """
     Professional task scheduler with support for multiple schedule types,
     retry logic, and execution tracking.
+
+    Features:
+    - Multiple schedule types: interval, daily, weekly, monthly, cron
+    - Configurable retry logic with exponential backoff
+    - Execution history with detailed status
+    - Thread-safe operations
+    - Graceful shutdown
     """
 
-    def __init__(self, config_path: str = "automation_config.json"):
+    def __init__(self, config_path: Union[str, Path] = "automation_config.json") -> None:
+        """
+        Initialize TaskScheduler.
+
+        Args:
+            config_path: Path to configuration file
+        """
         self.config_path = Path(config_path)
         self.tasks: Dict[str, AutomationTask] = {}
         self.execution_history: List[TaskExecution] = []
         self.running = False
         self.scheduler_thread: Optional[threading.Thread] = None
+        self._lock = threading.RLock()
         self._load_config()
 
-    def _load_config(self):
+    def _load_config(self) -> None:
         """Load tasks from configuration file."""
-        if self.config_path.exists():
-            try:
-                with open(self.config_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    for task_data in data.get("tasks", []):
-                        task = AutomationTask(**task_data)
-                        self.tasks[task.id] = task
-                logger.info(f"Loaded {len(self.tasks)} tasks from {self.config_path}")
-            except Exception as e:
-                logger.error(f"Failed to load config: {e}")
+        if not self.config_path.exists():
+            self.logger.info("Config file not found: %s", self.config_path)
+            return
 
-    def save_config(self):
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            for task_data in data.get("tasks", []):
+                task = AutomationTask(**task_data)
+                task.validate()
+                self.tasks[task.id] = task
+
+            self.logger.info("Loaded %d tasks from %s", len(self.tasks), self.config_path)
+        except json.JSONDecodeError as e:
+            raise ConfigurationError(
+                f"Invalid JSON in config file: {self.config_path}",
+                config_file=str(self.config_path),
+                cause=e,
+            ) from e
+        except Exception as e:
+            raise ConfigurationError(
+                f"Failed to load config: {self.config_path}",
+                config_file=str(self.config_path),
+                cause=e,
+            ) from e
+
+    def save_config(self) -> None:
         """Save tasks to configuration file."""
         data = {
             "tasks": [asdict(task) for task in self.tasks.values()],
-            "updated": datetime.now().isoformat()
+            "updated": datetime.now().isoformat(),
         }
-        with open(self.config_path, 'w', encoding='utf-8') as f:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.config_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        logger.info(f"Saved {len(self.tasks)} tasks to {self.config_path}")
+        self.logger.info("Saved %d tasks to %s", len(self.tasks), self.config_path)
 
-    def add_task(self, task: AutomationTask):
-        """Add a new automation task."""
-        self.tasks[task.id] = task
-        self.save_config()
-        if self.running:
-            self._schedule_task(task)
-        logger.info(f"Added task: {task.name} ({task.id})")
+    def add_task(self, task: AutomationTask) -> None:
+        """
+        Add a new automation task.
 
-    def remove_task(self, task_id: str):
-        """Remove a task."""
-        if task_id in self.tasks:
+        Args:
+            task: AutomationTask to add
+
+        Raises:
+            ValidationError: If task validation fails
+            TaskSchedulerError: If task ID already exists
+        """
+        task.validate()
+
+        with self._lock:
+            if task.id in self.tasks:
+                raise TaskSchedulerError(
+                    f"Task with ID '{task.id}' already exists",
+                    task_id=task.id,
+                )
+
+            self.tasks[task.id] = task
+            self.save_config()
+
+            if self.running:
+                self._schedule_task(task)
+
+        self.logger.info("Added task: %s (%s)", task.name, task.id)
+
+    def remove_task(self, task_id: str) -> None:
+        """
+        Remove a task.
+
+        Args:
+            task_id: Task ID to remove
+
+        Raises:
+            TaskSchedulerError: If task not found
+        """
+        with self._lock:
+            if task_id not in self.tasks:
+                raise TaskSchedulerError(
+                    f"Task not found: {task_id}",
+                    task_id=task_id,
+                )
+
             del self.tasks[task_id]
             self.save_config()
-            # Clear schedule for this task
             schedule.clear(task_id)
-            logger.info(f"Removed task: {task_id}")
 
-    def enable_task(self, task_id: str, enabled: bool = True):
-        """Enable or disable a task."""
-        if task_id in self.tasks:
+        self.logger.info("Removed task: %s", task_id)
+
+    def enable_task(self, task_id: str, enabled: bool = True) -> None:
+        """
+        Enable or disable a task.
+
+        Args:
+            task_id: Task ID
+            enabled: Whether to enable (True) or disable (False)
+
+        Raises:
+            TaskSchedulerError: If task not found
+        """
+        with self._lock:
+            if task_id not in self.tasks:
+                raise TaskSchedulerError(
+                    f"Task not found: {task_id}",
+                    task_id=task_id,
+                )
+
             self.tasks[task_id].enabled = enabled
             self.save_config()
+
             if not enabled:
                 schedule.clear(task_id)
             elif self.running:
                 self._schedule_task(self.tasks[task_id])
-            logger.info(f"Task {task_id} {'enabled' if enabled else 'disabled'}")
 
-    def _schedule_task(self, task: AutomationTask):
+        self.logger.info("Task %s %s", task_id, "enabled" if enabled else "disabled")
+
+    def _schedule_task(self, task: AutomationTask) -> None:
         """Schedule a task based on its configuration."""
         if not task.enabled:
             return
 
-        job = None
-        if task.schedule_type == "interval":
-            # Parse interval (e.g., "1h", "30m", "5s")
-            value = task.schedule_value
-            if value.endswith('h'):
-                job = schedule.every(int(value[:-1])).hours
-            elif value.endswith('m'):
-                job = schedule.every(int(value[:-1])).minutes
-            elif value.endswith('s'):
-                job = schedule.every(int(value[:-1])).seconds
-            else:
-                job = schedule.every(int(value)).minutes
+        try:
+            job = None
 
-        elif task.schedule_type == "daily":
-            job = schedule.every().day.at(task.schedule_value)
+            if task.schedule_type == "interval":
+                job = self._schedule_interval(task)
 
-        elif task.schedule_type == "weekly":
-            day = task.schedule_value.lower()
-            if day in ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']:
-                job = getattr(schedule.every(), day).at("09:00")
+            elif task.schedule_type == "daily":
+                job = schedule.every().day.at(task.schedule_value)
 
-        elif task.schedule_type == "monthly":
-            # Run on specific day of month at 09:00
-            day = int(task.schedule_value)
-            job = schedule.every().day.at("09:00")
-            # We'll filter by day in the job function
+            elif task.schedule_type == "weekly":
+                day = task.schedule_value.lower()
+                job = getattr(schedule.every(), day)
 
-        elif task.schedule_type == "cron":
-            # For cron, we use a custom approach
-            job = schedule.every().minute  # Check every minute
+            elif task.schedule_type == "monthly":
+                # Schedule daily and filter by day in execution
+                job = schedule.every().day.at("00:00")
 
-        if job:
-            job.do(self._execute_task, task.id).tag(task.id)
+            elif task.schedule_type == "cron":
+                # Check every minute for cron match
+                job = schedule.every().minute
 
-    def _execute_task(self, task_id: str):
+            if job:
+                job.do(self._execute_task, task.id).tag(task.id)
+                self.logger.debug("Scheduled task %s: %s", task.id, task.schedule_type)
+
+        except Exception as e:
+            self.logger.exception("Failed to schedule task %s", task.id)
+            raise TaskSchedulerError(
+                f"Failed to schedule task {task.id}",
+                task_id=task.id,
+                cause=e,
+            ) from e
+
+    def _schedule_interval(self, task: AutomationTask) -> schedule.Job:
+        """Schedule interval-based task."""
+        value = task.schedule_value
+        if value.endswith("h"):
+            return schedule.every(int(value[:-1])).hours
+        elif value.endswith("m"):
+            return schedule.every(int(value[:-1])).minutes
+        elif value.endswith("s"):
+            return schedule.every(int(value[:-1])).seconds
+        else:
+            # Default to minutes
+            return schedule.every(int(value)).minutes
+
+    def _execute_task(self, task_id: str) -> None:
         """Execute a scheduled task."""
-        if task_id not in self.tasks:
-            return
+        with self._lock:
+            if task_id not in self.tasks:
+                self.logger.warning("Task %s not found, skipping execution", task_id)
+                return
 
-        task = self.tasks[task_id]
+            task = self.tasks[task_id]
 
         # Check monthly schedule
         if task.schedule_type == "monthly":
@@ -198,26 +428,25 @@ class TaskScheduler:
             task_id=task.id,
             task_name=task.name,
             status=TaskStatus.RUNNING,
-            start_time=datetime.now().isoformat()
+            start_time=datetime.now().isoformat(),
         )
-        self.execution_history.append(execution)
 
-        logger.info(f"Executing task: {task.name}")
+        with self._lock:
+            self.execution_history.append(execution)
+
+        self.logger.info("Executing task: %s", task.name)
 
         try:
             # Prepare environment
             env = os.environ.copy()
             env.update(task.environment)
 
-            # Execute command
-            result = subprocess.run(
+            # Execute command WITHOUT shell=True for security
+            result = self._run_command_safe(
                 task.command,
-                shell=True,
                 cwd=task.working_dir,
                 env=env,
-                capture_output=True,
-                text=True,
-                timeout=task.timeout
+                timeout=task.timeout,
             )
 
             execution.end_time = datetime.now().isoformat()
@@ -230,33 +459,76 @@ class TaskScheduler:
 
             if result.returncode == 0:
                 execution.status = TaskStatus.COMPLETED
-                logger.info(f"Task completed: {task.name}")
+                self.logger.info("Task completed: %s", task.name)
             else:
                 execution.status = TaskStatus.FAILED
-                logger.error(f"Task failed: {task.name} - {result.stderr}")
+                self.logger.error("Task failed: %s - %s", task.name, result.stderr)
 
         except subprocess.TimeoutExpired:
             execution.end_time = datetime.now().isoformat()
             execution.status = TaskStatus.FAILED
             execution.error = f"Task timed out after {task.timeout} seconds"
-            logger.error(f"Task timeout: {task.name}")
+            self.logger.error("Task timeout: %s", task.name)
 
         except Exception as e:
             execution.end_time = datetime.now().isoformat()
             execution.status = TaskStatus.FAILED
             execution.error = str(e)
-            logger.error(f"Task error: {task.name} - {e}")
+            self.logger.exception("Task error: %s", task.name)
 
         # Handle retries
         if execution.status == TaskStatus.FAILED and execution.retry_count < task.max_retries:
             execution.retry_count += 1
-            logger.info(f"Retrying task {task.name} (attempt {execution.retry_count})")
-            time.sleep(task.retry_delay)
+            delay = task.retry_delay * (2 ** (execution.retry_count - 1))  # Exponential backoff
+            self.logger.info(
+                "Retrying task %s (attempt %d/%d) after %ds",
+                task.name, execution.retry_count, task.max_retries, delay
+            )
+            time.sleep(delay)
             self._execute_task(task_id)
 
+    def _run_command_safe(
+        self,
+        command: str,
+        cwd: str,
+        env: Dict[str, str],
+        timeout: int,
+    ) -> subprocess.CompletedProcess:
+        """
+        Run command safely without shell=True.
+
+        Args:
+            command: Command string
+            cwd: Working directory
+            env: Environment variables
+            timeout: Timeout in seconds
+
+        Returns:
+            CompletedProcess result
+        """
+        # Split command into arguments safely
+        args = shlex.split(command, posix=os.name == "posix")
+
+        return subprocess.run(
+            args,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
     def _matches_cron(self, cron_expr: str) -> bool:
-        """Simple cron expression matching (minute hour day month weekday)."""
-        # This is a simplified version - for production use python-croniter
+        """
+        Check if current time matches cron expression.
+
+        Args:
+            cron_expr: Cron expression (5 fields: minute hour day month weekday)
+
+        Returns:
+            True if matches, False otherwise
+        """
         parts = cron_expr.split()
         if len(parts) != 5:
             return False
@@ -265,79 +537,144 @@ class TaskScheduler:
         minute, hour, day, month, weekday = parts
 
         def match(field: str, value: int, max_val: int) -> bool:
-            if field == '*':
+            if field == "*":
                 return True
-            if '/' in field:
-                base, step = field.split('/')
-                if base == '*':
+            if "/" in field:
+                base, step = field.split("/")
+                if base == "*":
                     return value % int(step) == 0
-            if ',' in field:
-                return value in [int(x) for x in field.split(',')]
-            if '-' in field:
-                start, end = field.split('-')
+            if "," in field:
+                return value in [int(x) for x in field.split(",")]
+            if "-" in field:
+                start, end = field.split("-")
                 return int(start) <= value <= int(end)
-            return value == int(field)
+            try:
+                return value == int(field)
+            except ValueError:
+                return False
 
-        return (match(minute, now.minute, 59) and
-                match(hour, now.hour, 23) and
-                match(day, now.day, 31) and
-                match(month, now.month, 12) and
-                match(weekday, now.weekday(), 6))
+        return (
+            match(minute, now.minute, 59) and
+            match(hour, now.hour, 23) and
+            match(day, now.day, 31) and
+            match(month, now.month, 12) and
+            match(weekday, now.weekday(), 6)
+        )
 
-    def start(self):
+    def start(self) -> None:
         """Start the scheduler."""
-        if self.running:
-            return
+        with self._lock:
+            if self.running:
+                return
 
-        self.running = True
-        for task in self.tasks.values():
-            self._schedule_task(task)
+            self.running = True
+            for task in self.tasks.values():
+                self._schedule_task(task)
 
-        self.scheduler_thread = threading.Thread(target=self._run_scheduler, daemon=True)
-        self.scheduler_thread.start()
-        logger.info("Scheduler started")
+            self.scheduler_thread = threading.Thread(
+                target=self._run_scheduler,
+                daemon=True,
+                name="TaskScheduler",
+            )
+            self.scheduler_thread.start()
 
-    def _run_scheduler(self):
+        self.logger.info("Scheduler started with %d tasks", len(self.tasks))
+
+    def _run_scheduler(self) -> None:
         """Run the scheduler loop."""
         while self.running:
-            schedule.run_pending()
+            try:
+                schedule.run_pending()
+            except Exception as e:
+                self.logger.exception("Scheduler error")
             time.sleep(1)
 
-    def stop(self):
+    def stop(self) -> None:
         """Stop the scheduler."""
-        self.running = False
+        with self._lock:
+            self.running = False
+
         if self.scheduler_thread:
             self.scheduler_thread.join(timeout=5)
+
         schedule.clear()
-        logger.info("Scheduler stopped")
+        self.logger.info("Scheduler stopped")
 
     def run_task_now(self, task_id: str) -> TaskExecution:
-        """Manually trigger a task execution."""
-        if task_id not in self.tasks:
-            raise ValueError(f"Task not found: {task_id}")
+        """
+        Manually trigger a task execution.
+
+        Args:
+            task_id: Task ID to execute
+
+        Returns:
+            TaskExecution record
+
+        Raises:
+            TaskSchedulerError: If task not found
+        """
+        with self._lock:
+            if task_id not in self.tasks:
+                raise TaskSchedulerError(
+                    f"Task not found: {task_id}",
+                    task_id=task_id,
+                )
 
         self._execute_task(task_id)
-        return self.execution_history[-1]
 
-    def get_execution_history(self, task_id: Optional[str] = None, limit: int = 50) -> List[TaskExecution]:
-        """Get execution history."""
-        history = self.execution_history
+        with self._lock:
+            return self.execution_history[-1]
+
+    def get_execution_history(
+        self,
+        task_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[TaskExecution]:
+        """
+        Get execution history.
+
+        Args:
+            task_id: Optional task ID to filter by
+            limit: Maximum number of records to return
+
+        Returns:
+            List of TaskExecution records
+        """
+        with self._lock:
+            history = self.execution_history
+
         if task_id:
             history = [e for e in history if e.task_id == task_id]
+
         return history[-limit:]
 
     def get_task_status(self, task_id: str) -> Dict[str, Any]:
-        """Get current status of a task."""
-        if task_id not in self.tasks:
-            return {"error": "Task not found"}
+        """
+        Get current status of a task.
 
-        task = self.tasks[task_id]
-        recent = self.get_execution_history(task_id, limit=1)
+        Args:
+            task_id: Task ID
+
+        Returns:
+            Status dictionary
+
+        Raises:
+            TaskSchedulerError: If task not found
+        """
+        with self._lock:
+            if task_id not in self.tasks:
+                raise TaskSchedulerError(
+                    f"Task not found: {task_id}",
+                    task_id=task_id,
+                )
+
+            task = self.tasks[task_id]
+            recent = self.get_execution_history(task_id, limit=1)
 
         return {
             "task": asdict(task),
-            "last_execution": asdict(recent[0]) if recent else None,
-            "next_run": self._get_next_run(task)
+            "last_execution": recent[0].to_dict() if recent else None,
+            "next_run": self._get_next_run(task),
         }
 
     def _get_next_run(self, task: AutomationTask) -> Optional[str]:
@@ -353,9 +690,14 @@ class TaskScheduler:
         return None
 
 
-class GitHubActionsGenerator:
+class GitHubActionsGenerator(LoggerMixin):
     """
     Generate professional GitHub Actions workflows for CI/CD pipelines.
+
+    Supported workflow types:
+    - Python CI: Multi-version testing, linting, type checking, coverage
+    - Docker CI: Multi-platform builds, registry push, security scanning
+    - Release: Automated changelog generation, GitHub releases
     """
 
     @staticmethod
@@ -366,16 +708,35 @@ class GitHubActionsGenerator:
         lint_command: str = "ruff check .",
         format_command: str = "ruff format --check .",
         type_check_command: str = "mypy .",
-        publish: bool = False
+        publish: bool = False,
+        coverage_threshold: int = 80,
     ) -> str:
-        """Generate a Python CI workflow."""
+        """
+        Generate a Python CI workflow.
 
+        Args:
+            python_versions: Python versions to test
+            dependencies: Dependency files to install
+            test_command: Test command to run
+            lint_command: Lint command to run
+            format_command: Format check command
+            type_check_command: Type check command
+            publish: Whether to include PyPI publishing
+            coverage_threshold: Minimum coverage percentage
+
+        Returns:
+            Workflow YAML content
+        """
         if python_versions is None:
             python_versions = ["3.10", "3.11", "3.12"]
         if dependencies is None:
             dependencies = ["requirements.txt"]
 
-        workflow = f"""name: Python CI
+        dep_install = "\n          ".join(f"pip install -r {dep}" for dep in dependencies)
+
+        workflow = f"""# This workflow is auto-generated by AI_pro
+# Do not edit manually - changes will be overwritten
+name: Python CI
 
 on:
   push:
@@ -384,6 +745,11 @@ on:
     branches: [main, develop]
   schedule:
     - cron: '0 2 * * 1'  # Weekly on Monday 2 AM
+
+permissions:
+  contents: read
+  packages: read
+  security-events: write
 
 jobs:
   lint-and-format:
@@ -397,12 +763,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '{python_versions[0]}'
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install ruff mypy
-          {" ".join(f"pip install -r {dep}" for dep in dependencies)}
+          {dep_install}
 
       - name: Check formatting
         run: {format_command}
@@ -417,6 +784,7 @@ jobs:
     name: Test (Python ${{{{ matrix.python-version }}}})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: {python_versions}
     steps:
@@ -427,15 +795,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{{{ matrix.python-version }}}}
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install pytest pytest-cov
-          {" ".join(f"pip install -r {dep}" for dep in dependencies)}
+          {dep_install}
 
       - name: Run tests
-        run: {test_command} --cov=./ --cov-report=xml
+        run: {test_command} --cov=./ --cov-report=xml --cov-fail-under={coverage_threshold}
 
       - name: Upload coverage
         uses: codecov/codecov-action@v4
@@ -443,6 +812,15 @@ jobs:
           files: ./coverage.xml
           flags: unittests
           name: codecov-${{{{ matrix.python-version }}}}
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-${{{{ matrix.python-version }}}}
+          path: |
+            **/test-*.xml
+            **/coverage.xml
 
 """
 
@@ -483,14 +861,43 @@ jobs:
         dockerfile: str = "Dockerfile",
         image_name: str = "myapp",
         registry: str = "ghcr.io",
-        platforms: List[str] = None
+        platforms: List[str] = None,
+        scan: bool = True,
     ) -> str:
-        """Generate a Docker CI workflow."""
+        """
+        Generate a Docker CI workflow.
 
+        Args:
+            dockerfile: Path to Dockerfile
+            image_name: Docker image name
+            registry: Container registry
+            platforms: Target platforms
+            scan: Whether to include security scanning
+
+        Returns:
+            Workflow YAML content
+        """
         if platforms is None:
             platforms = ["linux/amd64", "linux/arm64"]
 
-        return f"""name: Docker CI
+        scan_step = ""
+        if scan:
+            scan_step = """
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{{{ steps.meta.outputs.tags }}}}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-results.sarif'"""
+
+        return f"""# This workflow is auto-generated by AI_pro
+# Do not edit manually - changes will be overwritten
+name: Docker CI
 
 on:
   push:
@@ -499,14 +906,16 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  security-events: write
+
 jobs:
   build:
     name: Build & Push Docker Image
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -543,7 +952,7 @@ jobs:
           tags: ${{{{ steps.meta.outputs.tags }}}}
           labels: ${{{{ steps.meta.outputs.labels }}}}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=max{scan_step}
 
   test:
     name: Test Docker Image
@@ -562,7 +971,9 @@ jobs:
     @staticmethod
     def generate_release_workflow() -> str:
         """Generate a release automation workflow."""
-        return """name: Release
+        return """# This workflow is auto-generated by AI_pro
+# Do not edit manually - changes will be overwritten
+name: Release
 
 on:
   push:
@@ -613,14 +1024,30 @@ jobs:
 """
 
 
-class SystemAutomation:
+class SystemAutomation(LoggerMixin):
     """
     System-level automation utilities.
+
+    Provides safe command execution, backup, cleanup, and health checks.
     """
 
     @staticmethod
-    def backup_directory(source: str, destination: str, exclude: List[str] = None) -> bool:
-        """Create a backup of a directory."""
+    def backup_directory(
+        source: Union[str, Path],
+        destination: Union[str, Path],
+        exclude: List[str] = None,
+    ) -> bool:
+        """
+        Create a backup of a directory.
+
+        Args:
+            source: Source directory path
+            destination: Destination directory path
+            exclude: Patterns to exclude
+
+        Returns:
+            True if successful, False otherwise
+        """
         import shutil
         from datetime import datetime
 
@@ -628,11 +1055,20 @@ class SystemAutomation:
             exclude = ['__pycache__', '.git', '.venv', 'venv', 'node_modules', '*.pyc', '*.log']
 
         try:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_name = f"backup_{Path(source).name}_{timestamp}"
-            backup_path = Path(destination) / backup_name
+            source_path = Path(source)
+            dest_path = Path(destination)
 
-            def ignore_patterns(dir, names):
+            if not source_path.exists():
+                raise SystemCommandError(
+                    f"Source directory does not exist: {source}",
+                    command="backup",
+                )
+
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_name = f"backup_{source_path.name}_{timestamp}"
+            backup_path = dest_path / backup_name
+
+            def ignore_patterns(dir_path, names):
                 ignored = []
                 for name in names:
                     for pattern in exclude:
@@ -643,71 +1079,143 @@ class SystemAutomation:
                             ignored.append(name)
                 return ignored
 
-            shutil.copytree(source, backup_path, ignore=ignore_patterns)
-            logger.info(f"Backup created: {backup_path}")
+            shutil.copytree(source_path, backup_path, ignore=ignore_patterns)
+            logger.info("Backup created: %s", backup_path)
             return True
+
         except Exception as e:
-            logger.error(f"Backup failed: {e}")
-            return False
+            logger.exception("Backup failed")
+            raise SystemCommandError(
+                f"Backup failed: {e}",
+                command="backup",
+                cause=e,
+            ) from e
 
     @staticmethod
-    def clean_old_files(directory: str, pattern: str, max_age_days: int = 30) -> int:
-        """Clean old files matching pattern."""
+    def clean_old_files(
+        directory: Union[str, Path],
+        pattern: str = "*.log",
+        max_age_days: int = 30,
+    ) -> int:
+        """
+        Clean old files matching pattern.
+
+        Args:
+            directory: Directory to clean
+            pattern: File pattern to match
+            max_age_days: Maximum file age in days
+
+        Returns:
+            Number of files cleaned
+        """
         import glob
         from datetime import datetime, timedelta
+
+        dir_path = Path(directory)
+        if not dir_path.exists():
+            raise SystemCommandError(
+                f"Directory does not exist: {directory}",
+                command="cleanup",
+            )
 
         cutoff = datetime.now() - timedelta(days=max_age_days)
         cleaned = 0
 
-        for file_path in glob.glob(os.path.join(directory, pattern)):
+        for file_path in glob.glob(str(dir_path / pattern)):
             try:
-                mtime = datetime.fromtimestamp(os.path.getmtime(file_path))
+                path = Path(file_path)
+                mtime = datetime.fromtimestamp(path.stat().st_mtime)
                 if mtime < cutoff:
-                    os.remove(file_path)
+                    path.unlink()
                     cleaned += 1
-                    logger.info(f"Removed old file: {file_path}")
+                    logger.info("Removed old file: %s", file_path)
             except Exception as e:
-                logger.error(f"Failed to remove {file_path}: {e}")
+                logger.error("Failed to remove %s: %s", file_path, e)
 
         return cleaned
 
     @staticmethod
-    def run_command(command: str, cwd: str = ".", timeout: int = 300) -> Dict[str, Any]:
-        """Run a shell command and return structured result."""
+    def run_command(
+        command: str,
+        cwd: Union[str, Path] = ".",
+        timeout: int = 300,
+        env: Dict[str, str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Run a shell command safely without shell=True.
+
+        Args:
+            command: Command to execute
+            cwd: Working directory
+            timeout: Timeout in seconds
+            env: Environment variables
+
+        Returns:
+            Dictionary with success, returncode, stdout, stderr
+        """
+        import shlex
+
         try:
+            # Split command safely
+            args = shlex.split(command, posix=os.name == "posix")
+
+            # Prepare environment
+            full_env = os.environ.copy()
+            if env:
+                full_env.update(env)
+
             result = subprocess.run(
-                command,
-                shell=True,
-                cwd=cwd,
+                args,
+                cwd=str(cwd),
+                env=full_env,
                 capture_output=True,
                 text=True,
-                timeout=timeout
+                timeout=timeout,
+                check=False,
             )
+
             return {
                 "success": result.returncode == 0,
                 "returncode": result.returncode,
                 "stdout": result.stdout,
-                "stderr": result.stderr
+                "stderr": result.stderr,
             }
+
         except subprocess.TimeoutExpired:
             return {
                 "success": False,
                 "returncode": -1,
                 "stdout": "",
-                "stderr": f"Command timed out after {timeout} seconds"
+                "stderr": f"Command timed out after {timeout} seconds",
             }
         except Exception as e:
             return {
                 "success": False,
                 "returncode": -1,
                 "stdout": "",
-                "stderr": str(e)
+                "stderr": str(e),
             }
 
+    @staticmethod
+    def health_check() -> Dict[str, Any]:
+        """
+        Perform system health check.
 
-def create_sample_config():
+        Returns:
+            Dictionary with health check results
+        """
+        checks = {
+            "disk_space": SystemAutomation.run_command("df -h /"),
+            "memory": SystemAutomation.run_command("free -h"),
+            "cpu_load": SystemAutomation.run_command("uptime"),
+            "processes": SystemAutomation.run_command("ps aux --sort=-%cpu | head -10"),
+        }
+        return checks
+
+
+def create_sample_config() -> Dict[str, Any]:
     """Create a sample automation configuration."""
-    config = {
+    return {
         "tasks": [
             {
                 "id": "daily_backup",
@@ -717,12 +1225,12 @@ def create_sample_config():
                 "schedule_value": "02:00",
                 "command": "python -m automation.automation backup",
                 "working_dir": ".",
-                "enabled": True,
+                "enabled": False,
                 "max_retries": 2,
                 "retry_delay": 300,
                 "timeout": 1800,
                 "environment": {},
-                "tags": ["backup", "daily"]
+                "tags": ["backup", "daily"],
             },
             {
                 "id": "weekly_cleanup",
@@ -732,12 +1240,12 @@ def create_sample_config():
                 "schedule_value": "sunday",
                 "command": "python -m automation.automation cleanup",
                 "working_dir": ".",
-                "enabled": True,
+                "enabled": False,
                 "max_retries": 1,
                 "retry_delay": 60,
                 "timeout": 600,
                 "environment": {},
-                "tags": ["cleanup", "weekly"]
+                "tags": ["cleanup", "weekly"],
             },
             {
                 "id": "hourly_health_check",
@@ -747,49 +1255,76 @@ def create_sample_config():
                 "schedule_value": "1h",
                 "command": "python -m automation.automation health-check",
                 "working_dir": ".",
-                "enabled": True,
+                "enabled": False,
                 "max_retries": 3,
                 "retry_delay": 60,
                 "timeout": 120,
                 "environment": {},
-                "tags": ["health", "monitoring"]
-            }
-        ]
+                "tags": ["health", "monitoring"],
+            },
+        ],
     }
 
-    return config
 
-
-def main():
+def main() -> None:
     """Command-line interface for automation tools."""
     import argparse
+    import sys
 
-    parser = argparse.ArgumentParser(description="Professional Automation Tools")
+    parser = argparse.ArgumentParser(
+        description="Professional Automation Tools",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
     # Scheduler commands
     scheduler_parser = subparsers.add_parser("scheduler", help="Run task scheduler")
-    scheduler_parser.add_argument("--config", default="automation_config.json", help="Config file path")
-    scheduler_parser.add_argument("--daemon", action="store_true", help="Run as daemon")
+    scheduler_parser.add_argument(
+        "--config",
+        default="automation_config.json",
+        help="Config file path",
+    )
+    scheduler_parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Run as daemon",
+    )
 
     # Task management
     task_parser = subparsers.add_parser("task", help="Manage tasks")
-    task_parser.add_argument("action", choices=["add", "remove", "enable", "disable", "list", "run", "status"])
+    task_parser.add_argument(
+        "action",
+        choices=["add", "remove", "enable", "disable", "list", "run", "status"],
+    )
     task_parser.add_argument("--id", help="Task ID")
     task_parser.add_argument("--name", help="Task name")
-    task_parser.add_argument("--config", default="automation_config.json", help="Config file path")
+    task_parser.add_argument(
+        "--config",
+        default="automation_config.json",
+        help="Config file path",
+    )
 
     # GitHub Actions generator
     gh_parser = subparsers.add_parser("github-actions", help="Generate GitHub Actions workflows")
-    gh_parser.add_argument("type", choices=["python-ci", "docker-ci", "release"])
+    gh_parser.add_argument(
+        "type",
+        choices=["python-ci", "docker-ci", "release"],
+    )
     gh_parser.add_argument("--output", help="Output file path")
-    gh_parser.add_argument("--python-versions", nargs="+", default=["3.10", "3.11", "3.12"])
+    gh_parser.add_argument(
+        "--python-versions",
+        nargs="+",
+        default=["3.10", "3.11", "3.12"],
+    )
     gh_parser.add_argument("--image-name", default="myapp")
     gh_parser.add_argument("--registry", default="ghcr.io")
 
     # System automation
     sys_parser = subparsers.add_parser("system", help="System automation utilities")
-    sys_parser.add_argument("action", choices=["backup", "cleanup", "health-check", "run"])
+    sys_parser.add_argument(
+        "action",
+        choices=["backup", "cleanup", "health-check", "run"],
+    )
     sys_parser.add_argument("--source", help="Source directory for backup")
     sys_parser.add_argument("--destination", help="Destination directory for backup")
     sys_parser.add_argument("--directory", help="Directory for cleanup")
@@ -799,7 +1334,11 @@ def main():
 
     # Config generator
     config_parser = subparsers.add_parser("init-config", help="Create sample configuration")
-    config_parser.add_argument("--output", default="automation_config.json", help="Output file path")
+    config_parser.add_argument(
+        "--output",
+        default="automation_config.json",
+        help="Output file path",
+    )
 
     args = parser.parse_args()
 
@@ -835,7 +1374,6 @@ def main():
             if not args.id or not args.name:
                 print("Error: --id and --name required for add")
                 return
-            # Interactive task creation would go here
             print("Use the config file to add tasks")
 
         elif args.action == "remove":
@@ -878,7 +1416,7 @@ def main():
             workflow = generator.generate_release_workflow()
 
         if args.output:
-            with open(args.output, 'w') as f:
+            with open(args.output, "w") as f:
                 f.write(workflow)
             print(f"Workflow written to: {args.output}")
         else:
@@ -900,13 +1438,7 @@ def main():
                 print("Error: --directory required for cleanup")
 
         elif args.action == "health-check":
-            # Simple health check
-            checks = {
-                "disk_space": SystemAutomation.run_command("df -h /"),
-                "memory": SystemAutomation.run_command("free -h"),
-                "cpu_load": SystemAutomation.run_command("uptime"),
-                "processes": SystemAutomation.run_command("ps aux --sort=-%cpu | head -10")
-            }
+            checks = SystemAutomation.health_check()
             print(json.dumps(checks, indent=2, ensure_ascii=False))
 
         elif args.action == "run":
@@ -916,7 +1448,7 @@ def main():
 
     elif args.command == "init-config":
         config = create_sample_config()
-        with open(args.output, 'w', encoding='utf-8') as f:
+        with open(args.output, "w", encoding="utf-8") as f:
             json.dump(config, f, ensure_ascii=False, indent=2)
         print(f"Sample configuration created: {args.output}")
 
