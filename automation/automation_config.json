@@ -1,0 +1,49 @@
+{
+  "tasks": [
+    {
+      "id": "daily_backup",
+      "name": "Daily Backup",
+      "description": "Backup project directories",
+      "schedule_type": "daily",
+      "schedule_value": "02:00",
+      "command": "python -m automation.automation backup",
+      "working_dir": ".",
+      "enabled": false,
+      "max_retries": 2,
+      "retry_delay": 300,
+      "timeout": 1800,
+      "environment": {},
+      "tags": ["backup", "daily"]
+    },
+    {
+      "id": "weekly_cleanup",
+      "name": "Weekly Cleanup",
+      "description": "Clean old log and temp files",
+      "schedule_type": "weekly",
+      "schedule_value": "sunday",
+      "command": "python -m automation.automation cleanup",
+      "working_dir": ".",
+      "enabled": false,
+      "max_retries": 1,
+      "retry_delay": 60,
+      "timeout": 600,
+      "environment": {},
+      "tags": ["cleanup", "weekly"]
+    },
+    {
+      "id": "hourly_health_check",
+      "name": "Hourly Health Check",
+      "description": "Check system health and services",
+      "schedule_type": "interval",
+      "schedule_value": "1h",
+      "command": "python -m automation.automation health-check",
+      "working_dir": ".",
+      "enabled": false,
+      "max_retries": 3,
+      "retry_delay": 60,
+      "timeout": 120,
+      "environment": {},
+      "tags": ["health", "monitoring"]
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+# PDF Analyzer Dependencies
+# Install with: pip install -r requirements.txt
+
+# Core PDF extraction backends (choose one or more)
+pypdf>=3.0.0
+pdfplumber>=0.10.0
+pymupdf>=1.23.0
+
+# Optional: for advanced text processing
+# nltk>=3.8
+# spacy>=3.7.0
