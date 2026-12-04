@@ -1,0 +1,69 @@
+version: '3.8'
+
+services:
+  # =============================================================================
+  # Go Gateway
+  # =============================================================================
+  go-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - PYTHON_SERVICE_URL=http://python-service:8000
+      - RATE_LIMIT_RPM=10
+      - REQUEST_TIMEOUT=5s
+      - RETRY_MAX=3
+      - RETRY_INITIAL_DELAY=100ms
+      - ENVIRONMENT=release
+    depends_on:
+      python-service:
+        condition: service_healthy
+    networks:
+      - ai-gateway-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      start_period: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # =============================================================================
+  # Python AI Service
+  # =============================================================================
+  python-service:
+    image: python:3.11-slim
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../AI_pro-20ba1349:/app:ro
+    working_dir: /app
+    command: >
+      sh -c "pip install --no-cache-dir fastapi uvicorn pypdf pydantic &&
+             python -m uvicorn api.main:app --host 0.0.0.0 --port 8000"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=INFO
+    networks:
+      - ai-gateway-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+
+networks:
+  ai-gateway-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  go-gateway-data:
+    driver: local
