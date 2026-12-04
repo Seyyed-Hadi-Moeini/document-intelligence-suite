@@ -5,7 +5,9 @@ Comprehensive unit tests with pytest.
 
 import json
 import os
+import subprocess
 import tempfile
+from typing import Dict, List, Optional
 import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock, call
@@ -586,6 +588,99 @@ class TestCreateSampleConfig:
         assert "daily_backup" in task_ids
         assert "weekly_cleanup" in task_ids
         assert "hourly_health_check" in task_ids
+
+
+class TestSchedulerRetry:
+    """Tests for scheduler retry logic."""
+
+    def test_task_fails_after_exact_max_retries(self) -> None:
+        """Test that a task fails after exactly max_retries attempts."""
+        scheduler = TaskScheduler()
+        task = AutomationTask(
+            id="retry_test",
+            name="Retry Test",
+            description="Test retry behavior",
+            schedule_type="interval",
+            schedule_value="1m",
+            command="fake_command",
+            max_retries=3,
+            retry_delay=0.01,  # Very short delay for testing
+        )
+        scheduler.tasks["retry_test"] = task
+
+        # Execute the task - it should fail and retry 3 times
+        # Mock _run_command_safe to always fail
+        original_run = scheduler._run_command_safe
+        scheduler._run_command_safe = lambda cmd, cwd, env, timeout: subprocess.CompletedProcess(
+            args=cmd, returncode=1, stdout=b"", stderr=b"command failed"
+        )
+
+        scheduler._execute_task("retry_test")
+
+        # Find the execution record
+        execution = None
+        for exec_record in scheduler.execution_history:
+            if exec_record.task_id == "retry_test":
+                execution = exec_record
+                break
+
+        assert execution is not None
+        # Should have attempted max_retries (3) times
+        assert execution.retry_count == 3, f"Expected retry_count=3, got {execution.retry_count}"
+        # Should be permanently failed after exhausting retries
+        assert execution.status == TaskStatus.FAILED
+        assert "after 3 retry attempts" in execution.error
+
+    def test_task_succeeds_on_second_attempt(self) -> None:
+        """Test that a task can succeed after one retry."""
+        scheduler = TaskScheduler()
+        execution_tracker: List[Optional[TaskExecution]] = []
+
+        task = AutomationTask(
+            id="retry_success",
+            name="Retry Success",
+            description="Test retry then success",
+            schedule_type="interval",
+            schedule_value="1m",
+            command="echo 'success'",  # This will succeed
+            max_retries=3,
+            retry_delay=0.01,
+        )
+        scheduler.tasks["retry_success"] = task
+
+        # Mock _run_command_safe to fail first, then succeed
+        call_count = {"value": 0}
+
+        def mock_run_command(cmd, cwd, env, timeout):
+            call_count["value"] += 1
+            if call_count["value"] == 1:
+                # First call fails
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout=b"", stderr=b"failed"
+                )
+            else:
+                # Second call succeeds
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout=b"success\n", stderr=b""
+                )
+
+        original_run = scheduler._run_command_safe
+        scheduler._run_command_safe = mock_run_command
+
+        scheduler._execute_task("retry_success")
+
+        # Find the execution record
+        execution = None
+        for exec_record in scheduler.execution_history:
+            if exec_record.task_id == "retry_success":
+                execution = exec_record
+                break
+
+        assert execution is not None
+        # Should have retried once (retry_count = 1)
+        assert execution.retry_count == 1, f"Expected retry_count=1, got {execution.retry_count}"
+        # Should eventually succeed
+        assert execution.status == TaskStatus.COMPLETED
 
 
 # Allow running tests directly

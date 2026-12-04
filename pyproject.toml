@@ -10,10 +10,10 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [
-    {name = "AI_pro", email = "ai-pro@example.com"}
+    {name = "AI_pro", email = "contact@ai-pro.dev"}
 ]
 maintainers = [
-    {name = "AI_pro Team", email = "team@ai-pro.example.com"}
+    {name = "AI_pro Team", email = "team@ai-pro.dev"}
 ]
 keywords = [
     "pdf",
@@ -78,10 +78,10 @@ all = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/ai-pro/ai-pro"
-Repository = "https://github.com/ai-pro/ai-pro"
-Issues = "https://github.com/ai-pro/ai-pro/issues"
-Documentation = "https://github.com/ai-pro/ai-pro/docs"
+Homepage = "https://github.com/Seyyed-Hadi-Moeini/document-intelligence-suite"
+Repository = "https://github.com/Seyyed-Hadi-Moeini/document-intelligence-suite"
+Issues = "https://github.com/Seyyed-Hadi-Moeini/document-intelligence-suite/issues"
+Documentation = "https://github.com/Seyyed-Hadi-Moeini/document-intelligence-suite/docs"
 
 [tool.setuptools.packages.find]
 where = ["."]

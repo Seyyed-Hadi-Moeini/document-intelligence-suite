@@ -8,13 +8,13 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.109.0-009688.svg?logo=fastapi)](https://fastapi.tiangolo.com/)
 [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![Type Checked: MyPy](https://img.shields.io/badge/type%20checked-mypy-5178c6.svg)](https://mypy-lang.org/)
-[![Coverage](https://img.shields.io/badge/coverage-90%25+-brightgreen.svg)](https://github.com/Seyyed-Hadi-Moeini/document-intelligence-suite)
+[![Tests](https://img.shields.io/badge/github%20actions%20workflow-green.svg)](https://github.com/Seyyed-Hadi-Moeini/document-intelligence-suite/actions/workflows/ci.yml)
 
 ---
 
 ## 🌟 Overview
 
-**Document Intelligence Suite** is a modular, production-ready Python project providing three core capabilities:
+**Document Intelligence Suite** is a modular Python project providing three core capabilities:
 
 | Module | Description | Key Features |
 |--------|-------------|--------------|

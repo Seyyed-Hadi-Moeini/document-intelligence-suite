@@ -405,7 +405,7 @@ class TaskScheduler(LoggerMixin):
             return schedule.every(int(value)).minutes
 
     def _execute_task(self, task_id: str) -> None:
-        """Execute a scheduled task."""
+        """Execute a scheduled task with retry support."""
         with self._lock:
             if task_id not in self.tasks:
                 self.logger.warning("Task %s not found, skipping execution", task_id)
@@ -434,58 +434,64 @@ class TaskScheduler(LoggerMixin):
         with self._lock:
             self.execution_history.append(execution)
 
-        self.logger.info("Executing task: %s", task.name)
+        while True:
+            self.logger.info("Executing task: %s (attempt %d/%d)", task.name, execution.retry_count + 1, task.max_retries + 1)
+            try:
+                # Prepare environment
+                env = os.environ.copy()
+                env.update(task.environment)
 
-        try:
-            # Prepare environment
-            env = os.environ.copy()
-            env.update(task.environment)
+                # Execute command WITHOUT shell=True for security
+                result = self._run_command_safe(
+                    task.command,
+                    cwd=task.working_dir,
+                    env=env,
+                    timeout=task.timeout,
+                )
 
-            # Execute command WITHOUT shell=True for security
-            result = self._run_command_safe(
-                task.command,
-                cwd=task.working_dir,
-                env=env,
-                timeout=task.timeout,
-            )
+                execution.end_time = datetime.now().isoformat()
+                execution.duration = (
+                    datetime.fromisoformat(execution.end_time) -
+                    datetime.fromisoformat(execution.start_time)
+                ).total_seconds()
+                execution.output = result.stdout if isinstance(result.stdout, str) else (result.stdout.decode("utf-8", errors="replace") if result.stdout else "")
+                execution.error = result.stderr if isinstance(result.stderr, str) else (result.stderr.decode("utf-8", errors="replace") if result.stderr else "")
 
-            execution.end_time = datetime.now().isoformat()
-            execution.duration = (
-                datetime.fromisoformat(execution.end_time) -
-                datetime.fromisoformat(execution.start_time)
-            ).total_seconds()
-            execution.output = result.stdout
-            execution.error = result.stderr
+                if result.returncode == 0:
+                    execution.status = TaskStatus.COMPLETED
+                    self.logger.info("Task completed: %s", task.name)
+                    break
+                else:
+                    execution.status = TaskStatus.FAILED
+                    self.logger.error("Task failed: %s - %s", task.name, execution.error)
 
-            if result.returncode == 0:
-                execution.status = TaskStatus.COMPLETED
-                self.logger.info("Task completed: %s", task.name)
-            else:
+            except subprocess.TimeoutExpired:
+                execution.end_time = datetime.now().isoformat()
                 execution.status = TaskStatus.FAILED
-                self.logger.error("Task failed: %s - %s", task.name, result.stderr)
+                execution.error = f"Task timed out after {task.timeout} seconds"
+                self.logger.error("Task timeout: %s", task.name)
 
-        except subprocess.TimeoutExpired:
-            execution.end_time = datetime.now().isoformat()
-            execution.status = TaskStatus.FAILED
-            execution.error = f"Task timed out after {task.timeout} seconds"
-            self.logger.error("Task timeout: %s", task.name)
+            except Exception as e:
+                execution.end_time = datetime.now().isoformat()
+                execution.status = TaskStatus.FAILED
+                execution.error = str(e)
+                self.logger.exception("Task error: %s", task.name)
 
-        except Exception as e:
-            execution.end_time = datetime.now().isoformat()
-            execution.status = TaskStatus.FAILED
-            execution.error = str(e)
-            self.logger.exception("Task error: %s", task.name)
-
-        # Handle retries
-        if execution.status == TaskStatus.FAILED and execution.retry_count < task.max_retries:
-            execution.retry_count += 1
-            delay = task.retry_delay * (2 ** (execution.retry_count - 1))  # Exponential backoff
-            self.logger.info(
-                "Retrying task %s (attempt %d/%d) after %ds",
-                task.name, execution.retry_count, task.max_retries, delay
-            )
-            time.sleep(delay)
-            self._execute_task(task_id)
+            # Handle retries - increment retry_count on the existing execution
+            # and respect max_retries to prevent infinite retries
+            if execution.status == TaskStatus.FAILED and execution.retry_count < task.max_retries:
+                execution.retry_count += 1
+                delay = task.retry_delay * (2 ** (execution.retry_count - 1))  # Exponential backoff
+                self.logger.info(
+                    "Retrying task %s (attempt %d/%d) after %fs",
+                    task.name, execution.retry_count, task.max_retries, delay
+                )
+                time.sleep(delay)
+                execution.status = TaskStatus.RUNNING
+            else:
+                if execution.status == TaskStatus.FAILED and execution.retry_count >= task.max_retries:
+                    execution.error = f"Task failed after {task.max_retries} retry attempts: {execution.error}"
+                break
 
     def _run_command_safe(
         self,
