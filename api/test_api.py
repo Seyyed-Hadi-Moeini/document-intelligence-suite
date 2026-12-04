@@ -439,22 +439,6 @@ def test_invalid_workflow_type() -> None:
 # System Tests
 # =============================================================================
 
-def test_system_command() -> None:
-    """Test running a system command."""
-    response = client.post(
-        "/api/v1/system/command",
-        json={
-            "command": "echo 'hello world'",
-            "timeout": 10,
-        },
-    )
-    assert response.status_code == 200
-    data = response.json()
-    assert "success" in data
-    assert data["success"] is True
-    assert "hello world" in data["stdout"]
-
-
 def test_system_health() -> None:
     """Test system health endpoint."""
     response = client.get("/api/v1/system/health")

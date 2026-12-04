@@ -12,6 +12,7 @@ Features:
 - Dependency injection for testability
 """
 
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -174,14 +175,6 @@ class GitHubWorkflowRequest(BaseModel):
     coverage_threshold: int = Field(default=80, ge=0, le=100)
 
 
-class SystemCommandRequest(BaseModel):
-    """Request model for system command execution."""
-    command: str = Field(..., min_length=1, max_length=512)
-    cwd: str = Field(default=".", max_length=256)
-    timeout: int = Field(default=300, ge=1, le=3600)
-    env: Dict[str, str] = Field(default_factory=dict)
-
-
 class BackupRequest(BaseModel):
     """Request model for directory backup."""
     source: str = Field(..., min_length=1)
@@ -334,13 +327,16 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS
+# CORS - restrict to trusted origins only
+# Allow localhost for development; add production frontend origins as needed
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 # Exception handlers
@@ -922,24 +918,6 @@ async def generate_workflow(
 # =============================================================================
 # System Endpoints
 # =============================================================================
-
-@app.post(
-    "/api/v1/system/command",
-    response_model=Dict[str, Any],
-    tags=["System"],
-)
-async def run_system_command(
-    request: SystemCommandRequest,
-) -> Dict[str, Any]:
-    """Run a system command."""
-    result = SystemAutomation.run_command(
-        request.command,
-        request.cwd,
-        request.timeout,
-        request.env,
-    )
-    return result
-
 
 @app.post(
     "/api/v1/system/backup",
